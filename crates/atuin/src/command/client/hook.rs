@@ -106,7 +106,21 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
         return Ok(());
     }
 
-    match HookEvent::from_json_str(&input, harness.name())? {
+    // Antigravity requires an answer on stdout for every invocation: allow pre-tool-use hooks
+    // (including ones for tools Atuin ignores) and acknowledge everything else with an empty
+    // object.
+    let event = if harness.name() == "agy" {
+        let (is_pre, event) = HookEvent::from_agy_json_str(&input)?;
+        if is_pre {
+            println!(r#"{{"decision":"allow"}}"#);
+        } else {
+            println!("{{}}");
+        }
+        event
+    } else {
+        HookEvent::from_json_str(&input, harness.name())?
+    };
+    match event {
         Some(HookEvent::Start {
             command,
             intent,
