@@ -61,6 +61,32 @@ fn parent(row: &AntigravityMessage) -> Option<String> {
     row.parent_id().map(|id| id.to_string())
 }
 
+/// Writes the summary agy keeps of the conversation into the app data directory `app`: its
+/// `title`, its `workspace` and the conversation that started it (`parent`, empty for none).
+async fn summarize(app: &Path, title: &str, workspace: &Path, parent: &str) {
+    let workspaces =
+        serde_json::to_string(&[url::Url::from_file_path(workspace).unwrap().as_str()]).unwrap();
+    let db = app.join("conversation_summaries.db");
+    let opts = SqliteConnectOptions::new().filename(&db).create_if_missing(true);
+    let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+    crate::db::query::<Sqlite>(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text, title text, \
+         workspace_uris text, parent_conversation_id text)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    crate::db::query::<Sqlite>("INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)")
+        .bind(ID)
+        .bind(title)
+        .bind(&workspaces)
+        .bind(parent)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_turn_reads_as_a_prompt_a_reply_with_its_calls_and_their_outputs() {
@@ -68,13 +94,14 @@ async fn a_turn_reads_as_a_prompt_a_reply_with_its_calls_and_their_outputs() {
         {"name": "run_command", "args": {"CommandLine": "ls"}},
         {"name": "read_file", "args": {"Path": "/w/README.md"}},
     ]);
-    let (_app, path) = conversation(&[
+    let (app, path) = conversation(&[
         prompt(0, "list and read"),
         reply(1, "", &calls),
         output(2, "Command exited with code 0.\n\nCommand output:\nREADME.md\r\n"),
         output(3, "1: hello"),
         reply(4, "Done.", &json!([])),
     ]);
+    summarize(app.path(), "", &app.path().join("w"), "").await;
 
     let rows = read(&path).await;
 
@@ -136,7 +163,8 @@ async fn a_command_that_exited_with_a_code_other_than_0_is_an_error(
     #[case] error: bool,
 ) {
     let calls = json!([{"name": "run_command", "args": {"CommandLine": "cat missing"}}]);
-    let (_app, path) = conversation(&[prompt(0, "run it"), reply(1, "", &calls), output(2, text)]);
+    let (app, path) = conversation(&[prompt(0, "run it"), reply(1, "", &calls), output(2, text)]);
+    summarize(app.path(), "", &app.path().join("w"), "").await;
 
     let rows = read(&path).await;
 
@@ -219,27 +247,7 @@ fn a_prompt_is_what_the_user_asked(#[case] content: &str, #[case] expected: &str
 async fn a_subagent_names_its_parent_and_the_conversation_its_title() {
     let (app, path) = conversation(&[prompt(0, "first")]);
     let workspace = app.path().join("project");
-    let workspaces =
-        serde_json::to_string(&[url::Url::from_file_path(&workspace).unwrap().as_str()]).unwrap();
-    let db = app.path().join("conversation_summaries.db");
-    let opts = SqliteConnectOptions::new().filename(&db).create_if_missing(true);
-    let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
-    crate::db::query::<Sqlite>(
-        "CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris \
-         text, parent_conversation_id text)",
-    )
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    crate::db::query::<Sqlite>(
-        "INSERT INTO conversation_summaries VALUES (?1, 'Edit File', ?2, 'parent-1')",
-    )
-    .bind(ID)
-    .bind(&workspaces)
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    conn.close().await.unwrap();
+    summarize(app.path(), "Edit File", &workspace, "parent-1").await;
 
     let rows = read(&path).await;
 
@@ -310,8 +318,8 @@ async fn background_task_completion_links_to_original_tool_call() {
         "created_at": "2026-11-20T04:36:49Z",
         "content": "<SYSTEM_MESSAGE>\n[Message] sender=c/task-5 content=Task id \"c/task-5\" finished with result:\nCommand exited with code 0.\n\nCommand output:\ndone\n</SYSTEM_MESSAGE>"
     });
-    let (_app, path) =
-        conversation(&[prompt(0, "run it"), reply(1, "", &calls), running, finished]);
+    let (app, path) = conversation(&[prompt(0, "run it"), reply(1, "", &calls), running, finished]);
+    summarize(app.path(), "", &app.path().join("w"), "").await;
 
     let rows = read(&path).await;
     let call_id = ToolCallId::from(format!("{}:0", id(&rows[1])));
@@ -424,24 +432,7 @@ async fn percent_encoded_workspace_uri_decodes_to_path() {
     let workspace = app.path().join("work sp").joined("\u{e9}");
     let uri = url::Url::from_file_path(&workspace).unwrap();
     assert!(uri.as_str().ends_with("/work%20sp/%C3%A9"));
-    let workspaces = serde_json::to_string(&[uri.as_str()]).unwrap();
-    let db = app.path().join("conversation_summaries.db");
-    let opts = SqliteConnectOptions::new().filename(&db).create_if_missing(true);
-    let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
-    crate::db::query::<Sqlite>(
-        "CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris \
-         text, parent_conversation_id text)",
-    )
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    crate::db::query::<Sqlite>("INSERT INTO conversation_summaries VALUES (?1, 'Space', ?2, '')")
-        .bind(ID)
-        .bind(&workspaces)
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    conn.close().await.unwrap();
+    summarize(app.path(), "Space", &workspace, "").await;
 
     let rows = read(&path).await;
     assert_eq!(rows[0].cwd(), Some(workspace));
@@ -494,4 +485,114 @@ async fn resuming_from_sidecar_checkpoint_skips_sidecar_and_reads_new_lines() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0.generation, 0);
     assert_eq!(parent(&rows[0].1), Some("u1".to_owned()));
+}
+
+/// The tool calls of a conversation and their results, as `(name, input, output)` per block.
+fn tool_payloads(rows: &[AntigravityMessage]) -> Vec<(String, Value)> {
+    rows.iter()
+        .flat_map(Message::content)
+        .filter_map(|block| match block {
+            Content::ToolUse(call) => Some((call.name, call.input)),
+            Content::ToolResult(result) => Some(("result".to_owned(), result.output)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A turn with one command call and its output, in a conversation whose summary isn't written.
+fn a_turn_with_a_call() -> (tempfile::TempDir, PathBuf) {
+    let calls = json!([{"name": "run_command", "args": {"CommandLine": "cat secrets.txt"}}]);
+    conversation(&[
+        prompt(0, "read it"),
+        reply(1, "", &calls),
+        output(2, "Command exited with code 0.\n\nCommand output:\nhunter2\r\n"),
+    ])
+}
+
+/// The conversations agy follows under `app`, as capture watches them, with held rows waiting
+/// `wait` for the summary.
+async fn followed(app: &Path, wait: Duration) -> AntigravitySession {
+    let sessions = AntigravitySessions::builder().root(app.join("brain")).pool(pool()).build();
+    let mut watch = Box::pin(sessions.listener().unwrap().watch());
+    let session = tokio::time::timeout(Duration::from_secs(10), watch.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // The watcher stops following the transcript once it is dropped.
+    tokio::spawn(async move { while watch.next().await.is_some() {} });
+    session.waiting_for_the_summary(wait)
+}
+
+/// A read of a transcript whose summary names no directory can't tell whether `cwd_filter`
+/// matches it, so its rows keep which tools ran and drop their input and output.
+#[rstest]
+#[tokio::test]
+async fn a_read_without_a_directory_keeps_no_tool_payloads() {
+    let (_app, path) = a_turn_with_a_call();
+
+    let rows = read(&path).await;
+
+    assert_eq!(rows.len(), 3);
+    assert_eq!(tool_payloads(&rows), [
+        ("run_command".to_owned(), Value::Null),
+        ("result".to_owned(), Value::Null),
+    ]);
+}
+
+/// A followed transcript's rows wait for the summary, and go out with the directory it names and
+/// their tool calls whole.
+#[rstest]
+#[tokio::test]
+async fn a_followed_read_holds_its_rows_until_the_summary_names_the_directory() {
+    let (app, _path) = a_turn_with_a_call();
+    let session = followed(app.path(), Duration::from_secs(600)).await;
+    let mut rows = Box::pin(session.messages_from(None));
+
+    let early = tokio::time::timeout(Duration::from_secs(3), rows.next()).await;
+    assert!(early.is_err(), "a row went out before the summary named its directory");
+
+    let workspace = app.path().join("project");
+    summarize(app.path(), "Read It", &workspace, "").await;
+    let mut released = Vec::new();
+    while released.len() < 3 {
+        let (_, row) = tokio::time::timeout(Duration::from_secs(10), rows.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        released.push(row);
+    }
+
+    assert!(released.iter().all(|row| row.cwd() == Some(workspace.clone())));
+    assert_eq!(tool_payloads(&released), [
+        ("run_command".to_owned(), json!({"CommandLine": "cat secrets.txt"})),
+        ("result".to_owned(), json!("Command exited with code 0.\n\nCommand output:\nhunter2\r\n")),
+    ]);
+}
+
+/// Held rows whose summary never comes go out once the transcript has been quiet for the wait,
+/// without a directory and so without their tool calls' input and output.
+#[rstest]
+#[tokio::test]
+async fn a_followed_read_whose_summary_never_comes_keeps_no_tool_payloads() {
+    let (app, _path) = a_turn_with_a_call();
+    let session = followed(app.path(), Duration::from_secs(2)).await;
+    let mut rows = Box::pin(session.messages_from(None));
+
+    let mut released = Vec::new();
+    while released.len() < 3 {
+        let (_, row) = tokio::time::timeout(Duration::from_secs(15), rows.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        released.push(row);
+    }
+
+    assert!(released.iter().all(|row| row.cwd().is_none()));
+    assert_eq!(tool_payloads(&released), [
+        ("run_command".to_owned(), Value::Null),
+        ("result".to_owned(), Value::Null),
+    ]);
 }

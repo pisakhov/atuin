@@ -22,6 +22,14 @@
 //! place in the response. agy marks a command's step `DONE` whatever its exit code, so an output
 //! that opens with `Command exited with code <n>.` for any `n` but 0 is an error.
 //!
+//! **Rows wait for the directory.** Capture leaves out the tool calls made in a directory that
+//! `cwd_filter` matches, and only the summary names a conversation's directory. agy writes the
+//! summary once the first turn ends, so a followed read holds its rows while the summary names no
+//! directory and stamps the directory on them once it does. Rows still without one `SUMMARY_WAIT`
+//! after the last line go on without it. A read of the transcript as it stands, such as an import,
+//! holds nothing. A row that goes without a directory goes without its tool calls' input and
+//! output, as when `threads.capture_tools` keeps only the names of the tools that ran.
+//!
 //! **Forks.** A fork's transcript starts with its first step past the one it was forked at; the
 //! steps before are read from its database (`conversations/<id>.db`) when there is no atuin
 //! sidecar, and capture links the fork to the conversation it was made from.
@@ -30,7 +38,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use futures::{Stream, StreamExt};
 use jiff::Timestamp;
@@ -65,6 +73,13 @@ pub(crate) const TRANSCRIPT_FILE: &str = "transcript_full.jsonl";
 
 /// The role of the reader's own title rows, which no step has.
 const TITLE_ROW: &str = "atuin-title";
+
+/// How often a followed read that holds rows checks the summary for the conversation's directory.
+const SUMMARY_POLL: Duration = Duration::from_secs(2);
+
+/// How long after a followed transcript's last line its held rows wait for the summary to name
+/// the conversation's directory.
+const SUMMARY_WAIT: Duration = Duration::from_secs(120);
 
 /// Where agy keeps its conversations: `brain/` under its app data directory.
 pub(crate) fn default_root() -> PathBuf {
@@ -228,6 +243,7 @@ impl Listener for AntigravityListener {
                     path: transcript,
                     changes: (!is_sidecar).then_some(stat),
                     pool: pool.clone(),
+                    summary_wait: SUMMARY_WAIT,
                 });
             }
         }
@@ -849,12 +865,34 @@ fn line_ending_at(bytes: &[u8], at: u64) -> Option<&[u8]> {
     Some(&before[start..])
 }
 
+/// Row `row` of a conversation that `meta` describes, when it can go out now. A followed read
+/// holds a row in `held` while the conversation's directory is unknown. A read of the transcript
+/// as it stands lets such a row go without its tool calls' input and output.
+fn admit(
+    mut row: AntigravityMessage,
+    meta: &Meta,
+    following: bool,
+    held: &mut Vec<(Checkpoint, AntigravityMessage)>,
+    at: Checkpoint,
+) -> Option<AntigravityMessage> {
+    if meta.cwd.is_some() && held.is_empty() {
+        return Some(row);
+    }
+    if following {
+        held.push((at, row));
+        return None;
+    }
+    row.withhold_tool_payloads();
+    Some(row)
+}
+
 #[derive(Debug, Clone)]
 pub struct AntigravitySession {
     id: SessionId,
     path: PathBuf,
     changes: Option<watch::Receiver<FileStat>>,
     pool: BlockingPool,
+    summary_wait: Duration,
 }
 
 impl AntigravitySession {
@@ -866,7 +904,15 @@ impl AntigravitySession {
             path,
             changes: None,
             pool,
+            summary_wait: SUMMARY_WAIT,
         }
+    }
+
+    /// This conversation, its held rows waiting `wait` for the summary rather than `SUMMARY_WAIT`.
+    #[cfg(test)]
+    const fn waiting_for_the_summary(mut self, wait: Duration) -> Self {
+        self.summary_wait = wait;
+        self
     }
 
     /// The conversation's own directory, `brain/<id>/`.
@@ -899,6 +945,10 @@ impl AntigravitySession {
             // inherited database steps), which go before every transcript line.
             let mut written = resume.is_some();
             let mut inherited_seeded = false;
+            // The rows of a followed transcript read while its directory is unknown, each with its
+            // checkpoint (see the module docs).
+            let mut held: Vec<(Checkpoint, AntigravityMessage)> = Vec::new();
+            let mut last_read = tokio::time::Instant::now();
             let dir = self.conversation_dir();
             let sidecar = match dir {
                 Some(dir) => self.pool.run(move || Sidecar::read(&dir)).await.ok().flatten(),
@@ -934,6 +984,16 @@ impl AntigravitySession {
                     None => Meta::default(),
                 };
                 let meta = Arc::new(meta);
+                if !held.is_empty()
+                    && (meta.cwd.is_some()
+                        || changes.is_none()
+                        || last_read.elapsed() >= self.summary_wait)
+                {
+                    for (at, row) in held.drain(..) {
+                        yield Ok((at, row.released(&meta)));
+                    }
+                }
+                let following = changes.is_some();
                 let tail_bytes: Vec<u8> = match chunk {
                     ReadChunk::Appended(tail) => tail,
                     ReadChunk::Full(bytes) => {
@@ -981,6 +1041,7 @@ impl AntigravitySession {
                             reader = Reader::default();
                             reader.seed(sidecar.as_ref());
                             inherited_seeded = false;
+                            held.clear();
                             if sidecar.is_none()
                                 && let Some(first) = first_step_index(&bytes)
                                 && first > 0
@@ -1020,7 +1081,9 @@ impl AntigravitySession {
                                 let at = Checkpoint { generation: starts, ..Checkpoint::new(0, b"") };
                                 last = last.or(Some(at));
                                 for row in rows {
-                                    yield Ok((at, row));
+                                    if let Some(row) = admit(row, &meta, following, &mut held, at) {
+                                        yield Ok((at, row));
+                                    }
                                 }
                             }
                         }
@@ -1035,13 +1098,18 @@ impl AntigravitySession {
                     let at = Checkpoint { generation: starts, ..Checkpoint::new(end, line) };
                     last = Some(at);
                     last_line_len = line.len();
-                    if let Some(row) = reader.row(line, &meta, fallback_branch) {
+                    last_read = tokio::time::Instant::now();
+                    if let Some(row) = reader.row(line, &meta, fallback_branch)
+                        && let Some(row) = admit(row, &meta, following, &mut held, at)
+                    {
                         yield Ok((at, row));
                     }
                 }
                 offset = end;
                 let current = meta.title.clone().or_else(|| sidecar.as_ref()?.title.clone());
+                // A title row goes with the last line, so it waits for the held rows before it.
                 if current != title
+                    && held.is_empty()
                     && let Some(at) = last
                     && let Some(text) = current
                 {
@@ -1051,7 +1119,15 @@ impl AntigravitySession {
                     title = Some(text);
                 }
                 let Some(wake) = changes.as_mut() else { break };
-                if wake.changed().await.is_err() {
+                let changed = if held.is_empty() {
+                    Some(wake.changed().await)
+                } else {
+                    tokio::select! {
+                        changed = wake.changed() => Some(changed),
+                        () = tokio::time::sleep(SUMMARY_POLL) => None,
+                    }
+                };
+                if changed.is_some_and(|changed| changed.is_err()) {
                     // The file is gone: what changed since it was last read is read once more.
                     changes = None;
                 }
@@ -1131,6 +1207,32 @@ impl AntigravityMessage {
                 git_branch: row.git_branch.clone().or_else(|| fallback_branch.map(str::to_owned)),
             },
             meta: Arc::clone(meta),
+        }
+    }
+
+    /// This held row, stamped with what `meta` says of its conversation now. Without a directory it
+    /// goes without its tool calls' input and output (see the module docs).
+    fn released(mut self, meta: &Arc<Meta>) -> Self {
+        if meta.cwd.is_some() {
+            self.meta = Arc::clone(meta);
+        } else {
+            self.withhold_tool_payloads();
+        }
+        self
+    }
+
+    /// Clears the input of this row's tool calls and the output of its tool results, and keeps
+    /// which tools ran.
+    fn withhold_tool_payloads(&mut self) {
+        let Kind::Row { content, .. } = &mut self.kind else {
+            return;
+        };
+        for block in content {
+            match block {
+                Content::ToolUse(call) => call.input = Value::Null,
+                Content::ToolResult(result) => result.output = Value::Null,
+                _ => {}
+            }
         }
     }
 
