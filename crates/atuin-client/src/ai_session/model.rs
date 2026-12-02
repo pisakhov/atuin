@@ -35,6 +35,8 @@ pub enum HarnessKind {
     Kiro = 9,
     Hermes = 10,
     Vibe = 11,
+    /// A local build before atuin's own Antigravity support named it `Agy` in its records.
+    #[serde(alias = "Agy")]
     Antigravity = 12,
     /// No harness atuin knows: unstated, or one a newer atuin added, whose records name it.
     #[serde(other)]
@@ -760,6 +762,20 @@ mod tests {
         let renamed = [&body[..at], zed, &body[at + amp.len()..]].concat();
         let read: Message = rmp_serde::from_slice(&renamed).unwrap();
         assert_eq!(read.session.harness, HarnessKind::Unknown);
+    }
+
+    /// Records that a local build before atuin's own Antigravity support wrote name the harness
+    /// `Agy`, and read as Antigravity.
+    #[rstest]
+    fn a_record_naming_agy_reads_as_antigravity() {
+        let mut msg = record_message();
+        msg.session.harness = HarnessKind::Antigravity;
+        let body = rmp_serde::to_vec(&msg).unwrap();
+        let (antigravity, agy) = (b"\xabAntigravity".as_slice(), b"\xa3Agy".as_slice());
+        let at = body.windows(antigravity.len()).position(|w| w == antigravity).unwrap();
+        let renamed = [&body[..at], agy, &body[at + antigravity.len()..]].concat();
+        let read: Message = rmp_serde::from_slice(&renamed).unwrap();
+        assert_eq!(read.session.harness, HarnessKind::Antigravity);
     }
 
     /// A newer build's v6 record can hold a block of a kind that this build doesn't know. The
