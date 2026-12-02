@@ -123,6 +123,30 @@ async fn a_turn_reads_as_a_prompt_a_reply_with_its_calls_and_their_outputs() {
     }
 }
 
+/// A command's step is `DONE` whatever its exit code, so the code its output opens with decides
+/// whether the output is an error.
+#[rstest]
+#[case("Command exited with code 0.\n\nCommand output:\nok\r\n", false)]
+#[case("Command exited with code 1.\n\nCommand output:\ncat: missing: No such file\r\n", true)]
+#[case("Command exited with code 127.\n\nCommand output:\n", true)]
+#[case("1: Command exited with code 1.", false)]
+#[tokio::test]
+async fn a_command_that_exited_with_a_code_other_than_0_is_an_error(
+    #[case] text: &str,
+    #[case] error: bool,
+) {
+    let calls = json!([{"name": "run_command", "args": {"CommandLine": "cat missing"}}]);
+    let (_app, path) = conversation(&[prompt(0, "run it"), reply(1, "", &calls), output(2, text)]);
+
+    let rows = read(&path).await;
+
+    assert_eq!(rows[2].content(), [Content::ToolResult(ToolResult {
+        call: ToolCallId::from(format!("{}:0", id(&rows[1]))),
+        output: json!(text),
+        error,
+    })]);
+}
+
 /// `/rewind` appends the new turn under the step indexes of the one it dropped: the dropped turn
 /// is a dead branch, and the new one goes on from where they part.
 #[rstest]

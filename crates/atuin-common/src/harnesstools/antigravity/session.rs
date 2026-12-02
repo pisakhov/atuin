@@ -19,7 +19,8 @@
 //!
 //! **Tool calls.** A model response names its calls without ids, and each call's output is the
 //! next tool step, in the order the calls were made. A call's id is its response's row id and its
-//! place in the response.
+//! place in the response. agy marks a command's step `DONE` whatever its exit code, so an output
+//! that opens with `Command exited with code <n>.` for any `n` but 0 is an error.
 //!
 //! **Forks.** A fork's transcript starts with its first step past the one it was forked at; the
 //! steps before are read from its database (`conversations/<id>.db`) when there is no atuin
@@ -392,6 +393,17 @@ fn output(content: &str) -> &str {
     rest
 }
 
+/// Whether a tool's output is that of a command that exited with a code other than 0. agy opens a
+/// `run_command` output with `Command exited with code <n>.` and marks its step `DONE` whatever
+/// the code is.
+fn command_failed(output: &str) -> bool {
+    output
+        .strip_prefix("Command exited with code ")
+        .and_then(|rest| rest.split_once('.'))
+        .and_then(|(code, _)| code.parse::<i64>().ok())
+        .is_some_and(|code| code != 0)
+}
+
 /// The background task id in a running-tool notice (`Tool is running as a background task with
 /// task id: <id>`).
 fn background_task_id(content: &str) -> Option<&str> {
@@ -724,7 +736,8 @@ impl Reader {
                 }
             }
             (_, kind) => {
-                let failed = kind == "ERROR" || step.status == "ERROR";
+                let failed =
+                    kind == "ERROR" || step.status == "ERROR" || command_failed(output(text));
                 match self.pending.pop_front() {
                     Some(call) => {
                         if step.status == "RUNNING"
