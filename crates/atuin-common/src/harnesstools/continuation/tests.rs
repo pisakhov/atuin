@@ -103,17 +103,19 @@ async fn read(source: AnyHarness) -> RehydrateSession {
         AnyHarness::Amp(_) => unreachable!("Amp keeps no transcript to read"),
         AnyHarness::Antigravity(_) => {
             let id = "c5efc5c4-6406-4ebd-9d32-2f4e90314063";
-            let lines: Vec<_> = AntigravitySession::open(
-                SessionId::from(id.to_owned()),
-                fixture(&format!(
-                    "antigravity/brain/{id}/.system_generated/logs/transcript_full.jsonl"
-                )),
-                pool(),
-            )
-            .read()
-            .try_collect()
-            .await
-            .unwrap();
+            let transcript = format!("brain/{id}/.system_generated/logs/transcript_full.jsonl");
+            // The conversation's summary names its directory, so its tool calls are read whole.
+            let app = tempfile::tempdir().unwrap();
+            let path = app.path().join(&transcript);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(&format!("antigravity/{transcript}")), &path).unwrap();
+            antigravity::session::tests::summarize(app.path(), "", &app.path().join("w"), "").await;
+            let lines: Vec<_> =
+                AntigravitySession::open(SessionId::from(id.to_owned()), path, pool())
+                    .read()
+                    .try_collect()
+                    .await
+                    .unwrap();
             session_of(id, rows_of(&lines))
         }
         AnyHarness::Vibe(_) => {

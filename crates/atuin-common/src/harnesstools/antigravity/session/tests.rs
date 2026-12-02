@@ -63,7 +63,7 @@ fn parent(row: &AntigravityMessage) -> Option<String> {
 
 /// Writes the summary agy keeps of the conversation into the app data directory `app`: its
 /// `title`, its `workspace` and the conversation that started it (`parent`, empty for none).
-async fn summarize(app: &Path, title: &str, workspace: &Path, parent: &str) {
+pub async fn summarize(app: &Path, title: &str, workspace: &Path, parent: &str) {
     let workspaces =
         serde_json::to_string(&[url::Url::from_file_path(workspace).unwrap().as_str()]).unwrap();
     let db = app.join("conversation_summaries.db");

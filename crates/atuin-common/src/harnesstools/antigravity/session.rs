@@ -989,7 +989,7 @@ impl AntigravitySession {
                         || changes.is_none()
                         || last_read.elapsed() >= self.summary_wait)
                 {
-                    for (at, row) in held.drain(..) {
+                    for (at, row) in std::mem::take(&mut held) {
                         yield Ok((at, row.released(&meta)));
                     }
                 }
@@ -1332,4 +1332,4 @@ impl Message for AntigravityMessage {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
